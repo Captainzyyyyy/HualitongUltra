@@ -432,7 +432,7 @@ void rgb_marquee_usb_idle_pwm_callback(nrfx_pwm_evt_type_t event_type) {
         callback_waiting6 = 1;
     }
 }
-void rgb_marquee_usb_idle(void) {
+void rgb_marquee_usb_idle(uint8_t led_count, bool fully_charged) {
     uint32_t *led_array = hw_get_led_array();
     const uint16_t delay_time = 25;
     static int16_t light_level = 99; //LED brightness value
@@ -444,20 +444,66 @@ void rgb_marquee_usb_idle(void) {
         return;
     }
 
-    if (rgb_marquee_usb_idle_step == 0) {
-        set_slot_light_color(rgb_marquee_usb_idle_color);
+    // Full charge: keep all eight LEDs steadily green.
+if (fully_charged) {
+    if (rgb_marquee_usb_idle_step != 9) {
+        rgb_marquee_stop();
+
+        // Turn off all LED positions first.
         for (uint8_t i = 0; i < RGB_LIST_NUM; i++) {
             nrf_gpio_pin_clear(led_array[i]);
         }
-        pwm_config.output_pins[0] = led_array[2];
-        pwm_config.output_pins[1] = led_array[3];
-        pwm_config.output_pins[2] = led_array[4];
-        pwm_config.output_pins[3] = led_array[5];
-        rgb_marquee_usb_idle_step = 1;
 
-        // Reset the state of the lamp when the USB is not turned on
+        // Select green and turn on all eight LED positions.
+        set_slot_light_color(RGB_GREEN);
+        for (uint8_t i = 0; i < RGB_LIST_NUM; i++) {
+            nrf_gpio_pin_set(led_array[i]);
+        }
+
+        // State 9 means the full-charge display is already active.
+        rgb_marquee_usb_idle_step = 9;
         rgb_marquee_usb_open_step = 0;
     }
+    return;
+}
+
+// Leave the full-charge display and restart the charging animation.
+if (rgb_marquee_usb_idle_step == 9) {
+    rgb_marquee_stop();
+}
+
+if (rgb_marquee_usb_idle_step == 0) {
+    // Restrict the requested LED count to 1-8.
+    if (led_count < 1) {
+        led_count = 1;
+    }
+    if (led_count > RGB_LIST_NUM) {
+        led_count = RGB_LIST_NUM;
+    }
+
+    // Select red and turn off all LED positions first.
+    set_slot_light_color(RGB_RED);
+    for (uint8_t i = 0; i < RGB_LIST_NUM; i++) {
+        nrf_gpio_pin_clear(led_array[i]);
+    }
+
+    // Turn on the number of LED positions corresponding to battery level.
+    for (uint8_t i = 0; i < led_count; i++) {
+        nrf_gpio_pin_set(led_array[i]);
+    }
+
+    // Use one inverted PWM channel on the shared active-low red line.
+    pwm_config.output_pins[0] = LED_R | NRF_DRV_PWM_PIN_INVERTED;
+    pwm_config.output_pins[1] = NRF_DRV_PWM_PIN_NOT_USED;
+    pwm_config.output_pins[2] = NRF_DRV_PWM_PIN_NOT_USED;
+    pwm_config.output_pins[3] = NRF_DRV_PWM_PIN_NOT_USED;
+
+    rgb_marquee_usb_idle_color = RGB_RED;
+    rgb_marquee_usb_idle_step = 1;
+
+    // Reset the USB communication animation state.
+    rgb_marquee_usb_open_step = 0;
+}
 
     if (rgb_marquee_usb_idle_step == 1) {
         light_level  = 0;
@@ -486,7 +532,7 @@ void rgb_marquee_usb_idle(void) {
             }
             if (rgb_marquee_usb_idle_step == 4) {
                 if (!NO_TIMEOUT_1MS(timer, delay_time)) {
-                    callback_waiting = 0;
+                    callback_waiting6 = 0;
                     light_level++;
                     rgb_marquee_usb_idle_step = 2;
                 }
@@ -523,17 +569,14 @@ void rgb_marquee_usb_idle(void) {
             }
             if (rgb_marquee_usb_idle_step == 8) {
                 if (!NO_TIMEOUT_1MS(timer, delay_time)) {
-                    callback_waiting = 0;
+                    callback_waiting6 = 0;
                     light_level--;
                     rgb_marquee_usb_idle_step = 6;
                 }
             }
         } else {
             rgb_marquee_usb_idle_step = 0;
-            //if (++rgb_marquee_usb_idle_color == RGB_WHITE) rgb_marquee_usb_idle_color = RGB_RED;
-            uint8_t new_color = rand() % 6;
-            for (; new_color == rgb_marquee_usb_idle_color; new_color = rand() % 6);
-            rgb_marquee_usb_idle_color = new_color;
+            rgb_marquee_usb_idle_color = RGB_RED;
         }
     }
 }

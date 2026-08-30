@@ -754,6 +754,10 @@ static void battery_level_meas_timeout_handler(void *p_context) {
     }
 }
 
+void battery_level_measure_now(void) {
+    battery_level_meas_timeout_handler(NULL);
+}
+
 void create_battery_timer(void) {
     ret_code_t err_code;
     // Create battery timer.
