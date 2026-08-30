@@ -74,6 +74,7 @@ static uint32_t m_gpregret_val;
 #define BATTERY_LED_STEP_DELAY_MS 50
 
 extern bool g_is_low_battery_shutdown;
+extern bool g_usb_led_marquee_enable;
 static void blink_usb_led_status(void);
 
 
@@ -343,7 +344,14 @@ static void system_off_enter(void) {
             return;
         }
     }
-
+    // USB may be inserted while the blocking shutdown animation is playing.
+    if (nrfx_power_usbstatus_get() != NRFX_POWER_USB_STATE_DISCONNECTED) {
+        m_system_off_processing = false;
+        g_usb_led_marquee_enable = true;
+        rgb_marquee_stop();
+        blink_usb_led_status();
+        return;
+    }
     // Disable the HF NFC event first
     NRF_NFCT->INTENCLR = NRF_NFCT_DISABLE_ALL_INT;
     // Then disable the LF LPCOMP event
@@ -1011,7 +1019,7 @@ static void run_button_function_by_settings(settings_button_function_t sbf) {
 
 /**@brief button press event process
  */
-extern bool g_usb_led_marquee_enable;
+
 static void button_press_process(void) {
     // Make sure that one of the AB buttons has a click event
     if (m_is_b_btn_release || m_is_a_btn_release) {
