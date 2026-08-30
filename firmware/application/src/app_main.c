@@ -60,6 +60,7 @@ static bool m_is_b_btn_release = false;
 static bool m_is_a_btn_release = false;
 
 static bool m_system_off_processing = false;
+static bool m_restore_usb_marquee_after_battery_display = false;
 
 // NFC field generator state
 volatile bool m_is_field_on = false;
@@ -70,8 +71,11 @@ static uint32_t m_gpregret_val;
 
 #define GPREGRET_CLEAR_VALUE_DEFAULT (0xFFFFFFFFUL)
 #define RESET_ON_LF_FIELD_EXISTS_Msk (1UL)
+#define BATTERY_LED_STEP_DELAY_MS 50
 
 extern bool g_is_low_battery_shutdown;
+extern bool g_usb_led_marquee_enable;
+static void blink_usb_led_status(void);
 
 
 /**@brief Function for assert macro callback.
@@ -340,7 +344,14 @@ static void system_off_enter(void) {
             return;
         }
     }
-
+    // USB may be inserted while the blocking shutdown animation is playing.
+    if (nrfx_power_usbstatus_get() != NRFX_POWER_USB_STATE_DISCONNECTED) {
+        m_system_off_processing = false;
+        g_usb_led_marquee_enable = true;
+        rgb_marquee_stop();
+        blink_usb_led_status();
+        return;
+    }
     // Disable the HF NFC event first
     NRF_NFCT->INTENCLR = NRF_NFCT_DISABLE_ALL_INT;
     // Then disable the LF LPCOMP event
@@ -522,6 +533,7 @@ static void check_wakeup_src(void) {
     } else if (m_reset_source & NRF_POWER_RESETREAS_VBUS_MASK) {
         // nrfx_power_usbstatus_get() can check usb attach status
         NRF_LOG_INFO("WakeUp from VBUS(USB)");
+        blink_usb_led_status();
 
         // USB plugged in and open communication break has its own light effect, no need to light up for the time being
         // set_slot_light_color(color);
@@ -595,7 +607,79 @@ static void cycle_slot(bool dec) {
     apply_slot_change(slot_now, slot_new);
 }
 
+static uint8_t get_battery_led_count(void) {
+    uint8_t led_count =
+            (percentage_batt_lvl * RGB_LIST_NUM + 99) / 100;
+
+    if (led_count < 1) {
+        led_count = 1;
+    }
+
+    if (led_count > RGB_LIST_NUM) {
+        led_count = RGB_LIST_NUM;
+    }
+
+    return led_count;
+}
+
+static bool battery_led_fill_animation(uint8_t led_count, uint8_t color) {
+    uint32_t *led_pins = hw_get_led_array();
+
+    rgb_marquee_stop();
+
+    for (uint8_t i = 0; i < RGB_LIST_NUM; i++) {
+        nrf_gpio_pin_clear(led_pins[i]);
+    }
+
+    set_slot_light_color(color);
+
+    for (uint8_t i = 0; i < led_count; i++) {
+        if (g_is_tag_emulating) {
+            light_up_by_slot();
+            return false;
+        }
+
+        nrf_gpio_pin_set(led_pins[i]);
+        bsp_delay_ms(BATTERY_LED_STEP_DELAY_MS);
+
+        if (g_is_tag_emulating) {
+            light_up_by_slot();
+            return false;
+        }
+    }   
+
+    return true;
+}
+
+static bool battery_led_empty_animation(uint8_t led_count, uint8_t color) {
+    uint32_t *led_pins = hw_get_led_array();
+
+    rgb_marquee_stop();
+    set_slot_light_color(color);
+
+    for (int i = (int)led_count - 1; i >= 0; i--) {
+        if (g_is_tag_emulating) {
+            light_up_by_slot();
+            return false;
+        }
+
+        nrf_gpio_pin_clear(led_pins[i]);
+        bsp_delay_ms(BATTERY_LED_STEP_DELAY_MS);
+
+        if (g_is_tag_emulating) {
+            light_up_by_slot();
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static void show_battery(void) {
+    if (nrfx_power_usbstatus_get() != NRFX_POWER_USB_STATE_DISCONNECTED) {
+        m_restore_usb_marquee_after_battery_display = true;
+        return;
+    }
     rgb_marquee_stop();
     uint32_t *led_pins = hw_get_led_array();
     // if still in the first 4s after boot, blink red while waiting for battery info
@@ -610,19 +694,38 @@ static void show_battery(void) {
         }
         bsp_delay_ms(100);
     }
-    // ok we have data, show level with cyan LEDs
-    for (int i = 0; i < RGB_LIST_NUM; i++) {
-        nrf_gpio_pin_clear(led_pins[i]);
+    // Show the battery level with the original cyan fill animation.
+    uint8_t nleds = get_battery_led_count();
+
+    if (!battery_led_fill_animation(nleds, RGB_CYAN)) {
+        return;
     }
-    set_slot_light_color(RGB_CYAN);
-    uint8_t nleds = (percentage_batt_lvl * 2) / 25; // 0->7 (8 for 100% but this is ignored)
-    for (int i = 0; i < RGB_LIST_NUM; i++) {
-        if (i <= nleds) {
-            nrf_gpio_pin_set(led_pins[i]);
-            bsp_delay_ms(50);
+
+    // Keep the completed battery display visible for 2 seconds.
+
+    for (uint16_t elapsed_ms = 0;
+            elapsed_ms < 2000;
+            elapsed_ms += 10) {
+
+        if (g_is_tag_emulating) {
+            light_up_by_slot();
+            return;
         }
+
+        bsp_delay_ms(10);
     }
-    // nothing special to finish, we wait for sleep or slot change
+
+    // Play the reverse animation before restoring the current slot.
+
+    if (!battery_led_empty_animation(nleds, RGB_CYAN)) {
+        return;
+    }
+
+    uint8_t current_slot = tag_emulation_get_slot();
+    set_slot_light_color(get_color_by_slot(current_slot));
+    light_up_by_slot();
+
+    m_restore_usb_marquee_after_battery_display = true;
 }
 
 #if defined(PROJECT_CHAMELEON_ULTRA)
@@ -916,7 +1019,7 @@ static void run_button_function_by_settings(settings_button_function_t sbf) {
 
 /**@brief button press event process
  */
-extern bool g_usb_led_marquee_enable;
+
 static void button_press_process(void) {
     // Make sure that one of the AB buttons has a click event
     if (m_is_b_btn_release || m_is_a_btn_release) {
@@ -938,6 +1041,12 @@ static void button_press_process(void) {
         }
         // Disable led marquee for usb at button pressed.
         g_usb_led_marquee_enable = false;
+        if (m_restore_usb_marquee_after_battery_display &&
+            nrfx_power_usbstatus_get() != NRFX_POWER_USB_STATE_DISCONNECTED) {
+            g_usb_led_marquee_enable = true;
+        }
+
+        m_restore_usb_marquee_after_battery_display = false;
         // Re-delay into hibernation (unless field is on)
         if (!m_is_field_on) {
             sleep_timer_start(SLEEP_DELAY_MS_BUTTON_CLICK);
@@ -945,23 +1054,115 @@ static void button_press_process(void) {
     }
 }
 
+#define CHARGE_FULL_CONFIRM_MS 1500000
+#define USB_LED_RESTORE_AFTER_FIELD_MS 2000
+
 extern bool g_usb_port_opened;
 static void blink_usb_led_status(void) {
     uint8_t slot = tag_emulation_get_slot();
     uint8_t color = get_color_by_slot(slot);
     uint8_t dir = slot > 3 ? 1 : 0;
     static bool is_working = false;
+    static bool previous_usb_port_opened = false;
+    static bool usb_charge_intro_played = false;
+    static bool charge_full_candidate = false;
+    static bool charge_full_latched = false;
+    static uint32_t charge_full_last_ticks = 0;
+    static uint32_t charge_full_elapsed_ticks = 0;
+    static bool previous_tag_emulating = false;
+    static bool field_restore_waiting = false;
+    static uint32_t field_restore_start_ticks = 0;
     if (nrfx_power_usbstatus_get() == NRFX_POWER_USB_STATE_DISCONNECTED) {
+        if (usb_charge_intro_played) {
+            uint8_t led_count = get_battery_led_count();
+            uint8_t exit_color =
+                    charge_full_latched ? RGB_GREEN : RGB_RED;
+
+            battery_led_empty_animation(led_count, exit_color);
+            usb_charge_intro_played = false;
+        }
         if (is_working) {
             rgb_marquee_stop();
             set_slot_light_color(color);
             light_up_by_slot();
             is_working = false;
         }
+
+        previous_usb_port_opened = false;
+        charge_full_candidate = false;
+        charge_full_latched = false;
+        charge_full_last_ticks = 0;
+        charge_full_elapsed_ticks = 0;
+        previous_tag_emulating = false;
+        field_restore_waiting = false;
+        field_restore_start_ticks = 0;
     } else {
+        if (g_is_tag_emulating) {
+            previous_tag_emulating = true;
+            field_restore_waiting = false;
+        } else if (previous_tag_emulating) {
+            previous_tag_emulating = false;
+            field_restore_waiting = true;
+            field_restore_start_ticks = app_timer_cnt_get();
+        }
+
+        if (field_restore_waiting) {
+            uint32_t field_elapsed_ticks =
+                app_timer_cnt_diff_compute(
+                        app_timer_cnt_get(),
+                        field_restore_start_ticks);
+
+            if (field_elapsed_ticks >=
+                    APP_TIMER_TICKS(USB_LED_RESTORE_AFTER_FIELD_MS)) {
+                g_usb_led_marquee_enable = true;
+                field_restore_waiting = false;
+                field_restore_start_ticks = 0;
+            }
+        }
+        
+        if (!charge_full_latched) {
+            if (percentage_batt_lvl >= 100) {
+                uint32_t now_ticks = app_timer_cnt_get();
+
+                if (!charge_full_candidate) {
+                    charge_full_candidate = true;
+                    charge_full_last_ticks = now_ticks;
+                    charge_full_elapsed_ticks = 0;
+                } else {
+                    charge_full_elapsed_ticks +=
+                            app_timer_cnt_diff_compute(
+                                    now_ticks,
+                                    charge_full_last_ticks);
+
+                    charge_full_last_ticks = now_ticks;
+
+                    if (charge_full_elapsed_ticks >=
+                            APP_TIMER_TICKS(CHARGE_FULL_CONFIRM_MS)) {
+                    charge_full_latched = true;
+                    }
+                }
+            } else {
+                charge_full_candidate = false;
+                charge_full_last_ticks = 0;
+                charge_full_elapsed_ticks = 0;
+            }
+        }
+
         // The light effect is enabled and can be displayed
         if (rgb_marquee_is_enabled()) {
+            if (g_usb_port_opened != previous_usb_port_opened) {
+                rgb_marquee_stop();
+
+                uint32_t *led_pins = hw_get_led_array();
+                for (uint8_t i = 0; i < RGB_LIST_NUM; i++) {
+                    nrf_gpio_pin_clear(led_pins[i]);
+                }
+
+                previous_usb_port_opened = g_usb_port_opened;
+            }
+
             is_working = true;
+
             if (g_usb_port_opened) {
                 uint8_t animation_config = settings_get_animation_config();
                 if (animation_config == SettingsAnimationModeSymmetric) {
@@ -970,7 +1171,24 @@ static void blink_usb_led_status(void) {
                     rgb_marquee_usb_open_sweep(color, dir);
                 }
             } else {
-                rgb_marquee_usb_idle();
+                uint8_t charging_led_count = get_battery_led_count();
+                bool fully_charged = charge_full_latched;
+
+                if (!usb_charge_intro_played) {
+                    uint8_t intro_color =
+                            fully_charged ? RGB_GREEN : RGB_RED;
+
+                    if (!battery_led_fill_animation(
+                            charging_led_count,
+                            intro_color)) {
+                        is_working = false;
+                        return;
+                    }
+
+usb_charge_intro_played = true;
+                }
+
+                rgb_marquee_usb_idle(charging_led_count, fully_charged);
             }
         } else {
             if (is_working) {
@@ -1020,6 +1238,7 @@ int main(void) {
     sleep_timer_init();       // Soft timer initialization for hibernation
     tag_emulation_init();     // Analog card initialization
     rgb_marquee_init();       // Light effect initialization
+    battery_level_measure_now();
 
     ble_passkey_init();       // init ble connect key.
 
